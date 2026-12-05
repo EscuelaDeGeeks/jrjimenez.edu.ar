@@ -5,3 +5,4 @@ wp-content_*
 wp-includes_*
 /wp-admin
 /wp-json
+__pycache__/

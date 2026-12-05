@@ -1,323 +1,271 @@
 #!/usr/bin/env python3
-"""Mirror juanramonjimenez-pulgarin.com as a static site with local assets."""
+"""Mirror juanramonjimenez-pulgarin.com into this repository as a static site.
+
+Run from anywhere: ``python scripts/mirror_site.py``. It removes the previously
+mirrored files, then downloads every page (sitemap + crawl) and every asset they
+use (CSS, JS, images, fonts, Elementor lazy-loaded webpack chunks), and rewrites:
+
+- links and assets of the site to root-relative paths (``/contacto/``, ``/wp-content/...``),
+  served by GitHub Pages under jrjimenez.edu.ar;
+- canonical/Open Graph/feed URLs and remaining mentions of the domain to jrjimenez.edu.ar;
+- the school email to info@jrjimenez.edu.ar.
+
+WordPress backend endpoints (``/wp-admin/admin-ajax.php``, ``/wp-json/``, ``*.php``)
+cannot exist on a static host, so they keep pointing at the live WordPress site:
+the contact forms still submit there.
+"""
 
 from __future__ import annotations
 
-import hashlib
 import re
+import shutil
 import subprocess
 import sys
-import time
 import xml.etree.ElementTree as ET
-from html.parser import HTMLParser
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import unquote, urljoin, urlsplit
 
-BASE_URL = "https://juanramonjimenez-pulgarin.com/"
-DOMAIN = "juanramonjimenez-pulgarin.com"
 ROOT = Path(__file__).resolve().parent.parent
-SITEMAP = f"{BASE_URL}wp-sitemap.xml"
-NS = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+DOMAIN = "juanramonjimenez-pulgarin.com"
+LIVE_ORIGIN = f"https://{DOMAIN}"
+NEW_DOMAIN = "jrjimenez.edu.ar"
+NEW_ORIGIN = f"https://{NEW_DOMAIN}"
+EMAILS = {"i.juanramonjimenez@gmail.com": "info@jrjimenez.edu.ar"}
+# Stands for LIVE_ORIGIN in backend URLs while the remaining mentions of the domain are replaced.
+BACKEND_MARK = "\x00wordpress-backend\x00"
+USER_AGENT ="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+
+# Kept when the previous mirror is removed.
+KEEP = {".git", ".gitignore", ".nojekyll", "CNAME", "scripts", "terminals", ".alta", ".claude"}
 
 ASSET_EXTENSIONS = {
-    ".css", ".js", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg",
-    ".woff", ".woff2", ".ttf", ".eot", ".ico", ".mp4", ".webm", ".pdf",
+    ".css", ".js", ".mjs", ".json", ".map", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif",
+    ".svg", ".ico", ".woff", ".woff2", ".ttf", ".eot", ".otf", ".mp4", ".webm", ".mp3", ".pdf",
 }
-SKIP_PATH_PREFIXES = ("/wp-admin/", "/wp-login", "/xmlrpc.php")
-SKIP_EXTENSIONS = {".php"}
+TEXT_EXTENSIONS = {".html", ".css", ".js", ".mjs", ".json", ".svg"}
+
+# A URL of the site, plain (https://dom/a/b) or JSON-escaped (https:\/\/dom\/a\/b).
+SITE_URL_RE = re.compile(
+    r"(?:https?:)?(?:\\?/){2}(?:www\.)?" + re.escape(DOMAIN) + r"((?:\\?/[^\s\"'<>()\\,&]*)*)"
+)
+CSS_URL_RE = re.compile(r"url\(\s*(['\"]?)([^)'\"]+)\1\s*\)", re.I)
+CSS_IMPORT_RE = re.compile(r"@import\s+(['\"])([^'\"]+)\1", re.I)
+ATTR_RE = re.compile(r"""\b(?:href|src|data-src|data-lazy-src|poster|srcset|data-srcset)\s*=\s*(["'])(.*?)\1""", re.I | re.S)
+SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.I | re.S)
+CHUNK_RE = re.compile(r"[\"']([\w.-]+\.bundle(?:\.min)?\.js)[\"']")
+# Elementor's AssetsLoader map: `${assetsUrl}lib/share-link/share-link${min}.js?ver=...`.
+ASSETS_LOADER_RE = re.compile(r"`\$\{\w+\}((?:lib|css|js)/[\w./-]*(?:\$\{\w+\}[\w./-]*)?\.(?:js|css))")
+
+# Parts of a page whose URLs must be absolute: canonical/alternate links, social meta, JSON-LD.
+ABSOLUTE_CONTEXT_RE = re.compile(
+    r"<link\b[^>]*\brel=[\"'](?:canonical|shortlink|alternate)[\"'][^>]*>"
+    r"|<meta\b[^>]*\b(?:property|name)=[\"'](?:og:|twitter:)[^>]*>"
+    r"|<script\b[^>]*application/ld\+json[^>]*>.*?</script>",
+    re.I | re.S,
+)
+# WordPress head links that only make sense with a live WordPress behind.
+DROP_HEAD_RE = re.compile(
+    r"[ \t]*<link\b[^>]*\brel=[\"'](?:https://api\.w\.org/|EditURI|wlwmanifest)[\"'][^>]*>\s*\n?"
+    r"|[ \t]*<link\b[^>]*\brel=[\"']alternate[\"'][^>]*(?:oembed|wp-json)[^>]*>\s*\n?",
+    re.I,
+)
 
 
-def curl_download(url: str, dest: Path, retries: int = 4) -> bool:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    for attempt in range(retries):
-        result = subprocess.run(
-            [
-                "curl", "-fsSL", "--retry", "3", "--retry-delay", "1",
-                "-A", "StaticMirror/1.0", "-o", str(dest), url,
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
-            return True
-        time.sleep(0.5 * (attempt + 1))
-    return False
+def fetch(url: str) -> bytes | None:
+    result = subprocess.run(
+        ["curl", "-fsSL", "--compressed", "--retry", "4", "--retry-delay", "1", "-A", USER_AGENT, url],
+        capture_output=True,
+    )
+    return result.stdout if result.returncode == 0 else None
 
 
-def curl_body(url: str, retries: int = 4) -> bytes | None:
-    for attempt in range(retries):
-        result = subprocess.run(
-            [
-                "curl", "-fsSL", "--retry", "3", "--retry-delay", "1",
-                "-A", "StaticMirror/1.0", url,
-            ],
-            capture_output=True,
-        )
-        if result.returncode == 0 and result.stdout:
-            return result.stdout
-        time.sleep(0.5 * (attempt + 1))
-    return None
+def is_backend(path: str) -> bool:
+    return path.startswith(("/wp-admin", "/wp-json", "/wp-login", "/xmlrpc")) or path.endswith(".php")
 
 
-def sanitize_path(url: str) -> Path:
-    parsed = urlparse(url)
-    path = parsed.path or "/"
-    if path.endswith("/"):
-        path += "index.html"
-    elif not Path(path).suffix:
-        path += ".html"
-    rel = path.lstrip("/")
-    if parsed.query:
-        p = Path(rel)
-        stem = f"{p.name}@{parsed.query.replace('/', '_')}"
-        rel = str(p.parent / stem) if str(p.parent) not in (".", "") else stem
-    return Path(rel)
+def is_asset(path: str) -> bool:
+    return path.startswith(("/wp-content", "/wp-includes")) or Path(path).suffix.lower() in ASSET_EXTENSIONS
 
 
-def is_same_site(url: str) -> bool:
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https", ""):
-        return False
-    if parsed.netloc and parsed.netloc != DOMAIN:
-        return False
-    path = parsed.path or "/"
-    for prefix in SKIP_PATH_PREFIXES:
-        if path.startswith(prefix):
-            return False
-    if any(path.endswith(ext) for ext in SKIP_EXTENSIONS):
-        return False
-    return True
+def is_file(path: str) -> bool:
+    """An asset path that names a file (not a base folder such as Elementor's `urls.assets`)."""
+    return bool(Path(path).suffix) and not path.endswith("/")
 
 
-def is_page_url(url: str) -> bool:
-    parsed = urlparse(url)
-    path = parsed.path or "/"
-    if path.startswith("/wp-content/") or path.startswith("/wp-includes/"):
-        return False
-    if path.startswith("/wp-json"):
-        return False
-    ext = Path(path).suffix.lower()
-    if ext in ASSET_EXTENSIONS:
-        return False
-    if ext in SKIP_EXTENSIONS:
-        return False
-    return True
+def is_feed(path: str) -> bool:
+    return path.rstrip("/").endswith("/feed")
 
 
-def is_asset_url(url: str) -> bool:
-    parsed = urlparse(url)
-    path = parsed.path or "/"
-    ext = Path(path).suffix.lower()
-    if ext in ASSET_EXTENSIONS:
-        return True
-    if path.startswith("/wp-content/") or path.startswith("/wp-includes/"):
-        return True
-    return False
+def page_file(path: str) -> Path:
+    """Local file of a page path: /a/b/ -> a/b/index.html."""
+    return ROOT / unquote(path).strip("/") / "index.html"
 
 
-def normalize_url(url: str, base: str = BASE_URL) -> str:
-    joined = urljoin(base, url)
-    parsed = urlparse(joined)
-    clean = parsed._replace(fragment="")
-    return urlunparse(clean)
+def asset_file(path: str) -> Path:
+    return ROOT / unquote(path).lstrip("/")
 
 
-class LinkExtractor(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.links: set[str] = set()
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = dict(attrs)
-        for key in ("href", "src", "data-src", "data-lazy-src", "poster"):
-            val = attr_map.get(key)
-            if val:
-                self.links.add(val)
-        srcset = attr_map.get("srcset")
-        if srcset:
-            for part in srcset.split(","):
-                piece = part.strip().split(" ", 1)[0]
-                if piece:
-                    self.links.add(piece)
+def site_path(url: str) -> tuple[str, str] | None:
+    """(path, query) of a URL of the site, or None for another site."""
+    parts = urlsplit(url)
+    host = parts.netloc.lower().removeprefix("www.")
+    if parts.scheme not in ("http", "https") or host != DOMAIN:
+        return None
+    return parts.path or "/", parts.query
 
 
-def extract_urls_from_css(css: str, base_url: str) -> set[str]:
-    urls: set[str] = set()
-    for match in re.finditer(r"url\((['\"]?)([^)'\"]+)\1\)", css, re.I):
-        urls.add(normalize_url(match.group(2).strip(), base_url))
-    for match in re.finditer(r"@import\s+(['\"])([^'\"]+)\1", css, re.I):
-        urls.add(normalize_url(match.group(2).strip(), base_url))
-    return urls
-
-
-def fetch_sitemap_urls() -> list[str]:
-    body = curl_body(SITEMAP)
-    if not body:
-        raise RuntimeError("Failed to fetch sitemap index")
-    root = ET.fromstring(body)
-    urls: list[str] = []
-    for sitemap in root.findall("sm:sitemap/sm:loc", NS):
-        sub_body = curl_body(sitemap.text.strip())
-        if not sub_body:
+def clean_previous_mirror() -> None:
+    for entry in ROOT.iterdir():
+        if entry.name in KEEP:
             continue
-        sub_root = ET.fromstring(sub_body)
-        for loc in sub_root.findall("sm:url/sm:loc", NS):
-            urls.append(loc.text.strip())
+        if entry.is_dir():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+
+def sitemap_urls() -> list[str]:
+    urls: list[str] = []
+    ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+    index = fetch(f"{LIVE_ORIGIN}/wp-sitemap.xml")
+    if not index:
+        raise RuntimeError("cannot fetch the sitemap")
+    for loc in ET.fromstring(index).findall("sm:sitemap/sm:loc", ns):
+        body = fetch(loc.text.strip())
+        if body:
+            urls += [u.text.strip() for u in ET.fromstring(body).findall("sm:url/sm:loc", ns)]
     return urls
 
 
-def rewrite_html(content: str, page_url: str, url_to_local: dict[str, str]) -> str:
-    def repl_attr(match: re.Match[str]) -> str:
-        quote = match.group(1)
-        raw = match.group(2)
-        if raw.startswith(("data:", "mailto:", "tel:", "javascript:", "#")):
-            return match.group(0)
-        abs_url = normalize_url(raw, page_url)
-        if abs_url in url_to_local:
-            return f"{match.group(0).split('=')[0]}={quote}{url_to_local[abs_url]}{quote}"
-        return match.group(0)
+def urls_in_text(text: str, base: str) -> set[str]:
+    """Absolute URLs referenced by a page, stylesheet or script."""
+    found = {LIVE_ORIGIN + m.group(1).replace("\\/", "/") for m in SITE_URL_RE.finditer(text)}
+    # Attributes only in markup: inside scripts, `src=` is code, not a link.
+    markup = "" if base.endswith((".js", ".css")) else SCRIPT_RE.sub("", text)
+    for m in ATTR_RE.finditer(markup):
+        for candidate in m.group(2).split(","):
+            ref = candidate.strip().split(" ")[0]
+            if ref and not ref.startswith(("data:", "mailto:", "tel:", "javascript:", "#", "{")):
+                found.add(urljoin(base, ref.replace("&amp;", "&")))
+    styles = text if base.endswith(".css") else markup
+    for regex in (CSS_URL_RE, CSS_IMPORT_RE):
+        for m in regex.finditer(styles):
+            ref = m.group(2).strip()
+            if not ref.startswith(("data:", "#")):
+                found.add(urljoin(base, ref))
+    if base.endswith(".js"):
+        found |= {urljoin(base, name) for name in CHUNK_RE.findall(text)}
+        if "/assets/" in base:
+            assets_root = base[: base.index("/assets/") + len("/assets/")]
+            for name in ASSETS_LOADER_RE.findall(text):
+                found.add(urljoin(assets_root, re.sub(r"\$\{\w+\}", ".min", name)))
+    return {u.split("#")[0] for u in found}
 
-    content = re.sub(
-        r"""(?:href|src|data-src|data-lazy-src|poster)\s*=\s*(['"])([^'"]+)\1""",
-        repl_attr,
-        content,
-        flags=re.I,
-    )
 
-    def repl_css_url(match: re.Match[str]) -> str:
-        raw = match.group(2).strip()
-        if raw.startswith("data:"):
-            return match.group(0)
-        abs_url = normalize_url(raw, page_url)
-        if abs_url in url_to_local:
-            return f"url({match.group(1)}{url_to_local[abs_url]}{match.group(1)})"
-        return match.group(0)
+def rewrite_site_url(match: re.Match[str], absolute: bool) -> str:
+    raw = match.group(0)
+    escaped = "\\/" in raw
+    rest = match.group(1).replace("\\/", "/")
+    parts = urlsplit(rest)
+    path, query, fragment = parts.path, parts.query, parts.fragment
+    if is_backend(path):
+        out = BACKEND_MARK + rest
+    elif not path and not query:
+        out = NEW_ORIGIN
+    else:
+        if is_asset(path):
+            query = ""
+        out = (NEW_ORIGIN if absolute else "") + (path or "/")
+        out += f"?{query}" if query else ""
+        out += f"#{fragment}" if fragment else ""
+    return out.replace("/", "\\/") if escaped else out
 
-    content = re.sub(
-        r"url\((['\"]?)([^)'\"]+)\1\)",
-        repl_css_url,
-        content,
-        flags=re.I,
-    )
-    return content
+
+def rewrite(text: str, absolute: bool = False) -> str:
+    """Point URLs of the live site to the mirror and apply the new domain and email."""
+    if not absolute:
+        text = DROP_HEAD_RE.sub("", text)
+        text = ABSOLUTE_CONTEXT_RE.sub(lambda m: rewrite(m.group(0), absolute=True), text)
+    text = SITE_URL_RE.sub(lambda m: rewrite_site_url(m, absolute), text)
+    text = re.sub(r"(?:www\.)?" + re.escape(DOMAIN), NEW_DOMAIN, text)
+    text = text.replace(BACKEND_MARK, LIVE_ORIGIN)
+    for old, new in EMAILS.items():
+        text = text.replace(old, new).replace(old.replace("@", "%40"), new.replace("@", "%40"))
+    return text
 
 
 def main() -> int:
-    print("Fetching sitemap URLs...")
-    seed_pages = fetch_sitemap_urls()
-    print(f"  {len(seed_pages)} URLs from sitemap")
+    clean_previous_mirror()
 
-    pages_todo: list[str] = []
+    pages: dict[str, bytes] = {}
+    queue = [u for u in sitemap_urls() + [LIVE_ORIGIN + "/"]]
     seen_pages: set[str] = set()
-    for u in seed_pages + [BASE_URL]:
-        nu = normalize_url(u)
-        if is_same_site(nu) and is_page_url(nu) and nu not in seen_pages:
-            seen_pages.add(nu)
-            pages_todo.append(nu)
-
-    assets_todo: set[str] = set()
-    downloaded: dict[str, Path] = {}
-    url_to_local: dict[str, str] = {}
-
-    def local_key(url: str) -> str:
-        rel = sanitize_path(url)
-        return rel.as_posix()
-
-    def download_resource(url: str) -> Path | None:
-        if url in downloaded:
-            return downloaded[url]
-        dest = ROOT / sanitize_path(url)
-        if dest.exists() and dest.stat().st_size > 0:
-            downloaded[url] = dest
-            url_to_local[url] = dest.relative_to(ROOT).as_posix()
-            return dest
-        print(f"  GET {url}")
-        if not curl_download(url, dest):
-            print(f"  FAIL {url}", file=sys.stderr)
-            return None
-        downloaded[url] = dest
-        url_to_local[url] = dest.relative_to(ROOT).as_posix()
-        return dest
-
-    idx = 0
-    while idx < len(pages_todo):
-        page_url = pages_todo[idx]
-        idx += 1
-        print(f"[page {idx}/{len(pages_todo)}] {page_url}")
-        body = curl_body(page_url)
-        if not body:
-            print(f"  skip (no body): {page_url}", file=sys.stderr)
+    asset_urls: set[str] = set()
+    while queue:
+        url = queue.pop(0)
+        sp = site_path(url)
+        if not sp or sp[1] or is_backend(sp[0]) or is_asset(sp[0]):
             continue
-
-        html = body.decode("utf-8", errors="replace")
-        parser = LinkExtractor()
-        parser.feed(html)
-
-        for raw in list(parser.links):
-            abs_url = normalize_url(raw, page_url)
-            if not is_same_site(abs_url):
-                continue
-            if is_page_url(abs_url) and abs_url not in seen_pages:
-                seen_pages.add(abs_url)
-                pages_todo.append(abs_url)
-            elif is_asset_url(abs_url):
-                assets_todo.add(abs_url)
-
-        dest = ROOT / sanitize_path(page_url)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(body)
-        downloaded[page_url] = dest
-        url_to_local[page_url] = dest.relative_to(ROOT).as_posix()
-
-    print(f"\nDownloading {len(assets_todo)} assets...")
-    pending = list(assets_todo)
-    css_queue: list[tuple[str, str]] = []
-
-    for i, asset_url in enumerate(pending, 1):
-        print(f"[asset {i}/{len(pending)}] {asset_url}")
-        dest = download_resource(asset_url)
-        if not dest:
+        path = sp[0] if sp[0].endswith("/") else sp[0] + "/"
+        if path in seen_pages:
             continue
-        if dest.suffix.lower() == ".css" or "@ver=" in dest.name:
-            try:
-                css_text = dest.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+        seen_pages.add(path)
+        body = fetch(LIVE_ORIGIN + path)
+        if body is None:
+            print(f"FAIL page {path}", file=sys.stderr)
+            continue
+        print(f"page {path}")
+        pages[path] = body
+        if is_feed(path):
+            continue
+        for ref in urls_in_text(body.decode("utf-8", "replace"), LIVE_ORIGIN + path):
+            rsp = site_path(ref)
+            if not rsp or is_backend(rsp[0]):
                 continue
-            for ref in extract_urls_from_css(css_text, asset_url):
-                if not is_same_site(ref):
+            if is_asset(rsp[0]):
+                if is_file(rsp[0]):
+                    asset_urls.add(LIVE_ORIGIN + rsp[0])
+            else:
+                queue.append(ref)
+
+    assets: dict[str, bytes] = {}
+    pending = set(asset_urls)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        while pending:
+            batch = sorted(pending - assets.keys())
+            pending = set()
+            for url, body in zip(batch, pool.map(fetch, batch)):
+                if body is None:
+                    print(f"FAIL asset {url}", file=sys.stderr)
+                    assets[url] = b""
                     continue
-                if is_asset_url(ref) and ref not in assets_todo and ref not in downloaded:
-                    pending.append(ref)
-                    assets_todo.add(ref)
-                    print(f"  + css ref {ref}")
+                assets[url] = body
+                if Path(urlsplit(url).path).suffix.lower() in (".css", ".js"):
+                    for ref in urls_in_text(body.decode("utf-8", "replace"), url):
+                        rsp = site_path(ref)
+                        if rsp and is_asset(rsp[0]) and is_file(rsp[0]) and not is_backend(rsp[0]):
+                            candidate = LIVE_ORIGIN + rsp[0]
+                            if candidate not in assets:
+                                pending.add(candidate)
+            print(f"assets: {len(assets)} fetched, {len(pending)} more found")
 
-    print("\nRewriting links in HTML and CSS...")
-    for url, path in list(downloaded.items()):
-        if path.suffix.lower() not in {".html", ".css"} and not path.name.endswith(".css"):
-            if "css" not in path.name:
-                continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except (OSError, UnicodeDecodeError):
+    for url, body in assets.items():
+        if not body:
             continue
-        base_page = url if url.endswith((".html", "/")) or is_page_url(url) else BASE_URL
-        rewritten = rewrite_html(text, base_page, url_to_local)
-        if rewritten != text:
-            path.write_text(rewritten, encoding="utf-8")
+        dest = asset_file(urlsplit(url).path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.suffix.lower() in TEXT_EXTENSIONS:
+            body = rewrite(body.decode("utf-8", "replace")).encode("utf-8")
+        dest.write_bytes(body)
 
-    # Pretty URLs: copy section folders if only index.html exists
-    for page_url in seen_pages:
-        parsed = urlparse(page_url)
-        if not parsed.path.endswith("/"):
-            continue
-        src = ROOT / sanitize_path(page_url)
-        if src.name == "index.html" and src.exists():
-            folder_index = src
-            alt = ROOT / (parsed.path.strip("/") + ".html")
-            if not alt.exists():
-                alt.write_bytes(folder_index.read_bytes())
+    for path, body in pages.items():
+        dest = page_file(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(rewrite(body.decode("utf-8", "replace"), absolute=is_feed(path)), encoding="utf-8")
 
-    print(f"\nDone. Pages: {len(seen_pages)}, files: {len(downloaded)}")
+    failed = sum(1 for b in assets.values() if not b)
+    print(f"Done: {len(pages)} pages, {len(assets) - failed} assets, {failed} failed")
     return 0
 
 
