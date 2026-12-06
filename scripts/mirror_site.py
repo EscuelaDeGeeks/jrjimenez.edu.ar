@@ -37,7 +37,7 @@ BACKEND_MARK = "\x00wordpress-backend\x00"
 USER_AGENT ="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
 # Kept when the previous mirror is removed.
-KEEP = {".git", ".gitignore", ".nojekyll", "CNAME", "scripts", "terminals", ".alta", ".claude"}
+KEEP = {".git", ".gitignore", ".nojekyll", "CNAME", "AGENTS.md", "scripts", "terminals", ".alta", ".claude"}
 
 ASSET_EXTENSIONS = {
     ".css", ".js", ".mjs", ".json", ".map", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif",
