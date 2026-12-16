@@ -7,8 +7,7 @@ use (CSS, JS, images, fonts, Elementor lazy-loaded webpack chunks), and rewrites
 
 - links and assets of the site to root-relative paths (``/contacto/``, ``/wp-content/...``),
   served by GitHub Pages under jrjimenez.edu.ar;
-- canonical/Open Graph/feed URLs and remaining mentions of the domain to jrjimenez.edu.ar;
-- the school email to info@jrjimenez.edu.ar.
+- canonical/Open Graph/feed URLs and remaining mentions of the domain to jrjimenez.edu.ar.
 
 WordPress backend endpoints (``/wp-admin/admin-ajax.php``, ``/wp-json/``, ``*.php``)
 cannot exist on a static host, so they keep pointing at the live WordPress site:
@@ -31,7 +30,6 @@ DOMAIN = "juanramonjimenez-pulgarin.com"
 LIVE_ORIGIN = f"https://{DOMAIN}"
 NEW_DOMAIN = "jrjimenez.edu.ar"
 NEW_ORIGIN = f"https://{NEW_DOMAIN}"
-EMAILS = {"i.juanramonjimenez@gmail.com": "info@jrjimenez.edu.ar"}
 # Stands for LIVE_ORIGIN in backend URLs while the remaining mentions of the domain are replaced.
 BACKEND_MARK = "\x00wordpress-backend\x00"
 USER_AGENT ="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
@@ -183,16 +181,13 @@ def rewrite_site_url(match: re.Match[str], absolute: bool) -> str:
 
 
 def rewrite(text: str, absolute: bool = False) -> str:
-    """Point URLs of the live site to the mirror and apply the new domain and email."""
+    """Point URLs of the live site to the mirror and apply the new domain."""
     if not absolute:
         text = DROP_HEAD_RE.sub("", text)
         text = ABSOLUTE_CONTEXT_RE.sub(lambda m: rewrite(m.group(0), absolute=True), text)
     text = SITE_URL_RE.sub(lambda m: rewrite_site_url(m, absolute), text)
     text = re.sub(r"(?:www\.)?" + re.escape(DOMAIN), NEW_DOMAIN, text)
-    text = text.replace(BACKEND_MARK, LIVE_ORIGIN)
-    for old, new in EMAILS.items():
-        text = text.replace(old, new).replace(old.replace("@", "%40"), new.replace("@", "%40"))
-    return text
+    return text.replace(BACKEND_MARK, LIVE_ORIGIN)
 
 
 def main() -> int:
